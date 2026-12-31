@@ -45,11 +45,27 @@ jobs:
 
       - name: Install dependencies
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           pnpm install --frozen-lockfile
           if ($LASTEXITCODE -ne 0) {
-            Write-Warning "pnpm-lock.yaml broken or out of sync; removing and reinstalling with --no-frozen-lockfile"
+            Write-Warning "pnpm-lock.yaml broken or out of sync; resolving git short SHA and reinstalling with --no-frozen-lockfile"
             Remove-Item -Force pnpm-lock.yaml -ErrorAction SilentlyContinue
+            $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+            if ($pkg.dependencies.kugoumusicapi -match '^github:([^/]+/[^#]+)#([0-9a-f]{7,39})$') {
+              $repo = $Matches[1]
+              $shortRef = $Matches[2]
+              $fullSha = (gh api "repos/$repo/commits/$shortRef" --jq ".sha" 2>$null).Trim()
+              if ($LASTEXITCODE -eq 0 -and $fullSha -match '^[0-9a-f]{40}$') {
+                Write-Host "Resolved $repo#$shortRef -> $fullSha"
+                $pkg.dependencies.kugoumusicapi = "github:$repo#$fullSha"
+              } else {
+                Write-Warning "Failed to resolve short SHA $shortRef, falling back to default branch of $repo"
+                $pkg.dependencies.kugoumusicapi = "github:$repo"
+              }
+              $pkg | ConvertTo-Json -Depth 20 | Set-Content package.json -Encoding UTF8
+            }
             pnpm install --no-frozen-lockfile
           }
 
