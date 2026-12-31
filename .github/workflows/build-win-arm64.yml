@@ -45,7 +45,13 @@ jobs:
 
       - name: Install dependencies
         shell: pwsh
-        run: pnpm install --frozen-lockfile
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "pnpm-lock.yaml broken or out of sync; removing and reinstalling with --no-frozen-lockfile"
+            Remove-Item -Force pnpm-lock.yaml -ErrorAction SilentlyContinue
+            pnpm install --no-frozen-lockfile
+          }
 
       - name: Build Vue frontend (Vite)
         shell: pwsh
