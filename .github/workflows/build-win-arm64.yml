@@ -1,1 +1,143 @@
+name: Build Windows ARM64 (Native)
 
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Windows 打包格式 (nsis=安装版, portable=免安装便携版, both=两者都打)"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - nsis
+          - portable
+      publish_release:
+        description: "是否自动发布到当前仓库的 GitHub Releases"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-win-arm64:
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Vue frontend (Vite)
+        shell: pwsh
+        run: pnpm run build
+
+      - name: Generate native ARM64 electron-builder wrapper config
+        shell: pwsh
+        run: |
+          @'
+          import rawConfig from './electron-builder.config.js';
+
+          const baseConfig = rawConfig?.default ?? rawConfig;
+          const targetInput = process.env.BUILD_TARGET || 'both';
+          const targets =
+            targetInput === 'both'
+              ? [
+                  { target: 'nsis', arch: ['arm64'] },
+                  { target: 'portable', arch: ['arm64'] },
+                ]
+              : [{ target: targetInput, arch: ['arm64'] }];
+
+          export default {
+            ...baseConfig,
+            directories: {
+              ...(baseConfig.directories || {}),
+              output: 'out-arm64',
+            },
+            win: {
+              ...(baseConfig.win || {}),
+              target: targets,
+            },
+          };
+          '@ | Set-Content -Path electron-builder.arm64.mjs -Encoding UTF8
+
+      - name: Package Windows ARM64 Electron app
+        shell: pwsh
+        env:
+          NODE_ENV: production
+          BUILD_TARGET: ${{ inputs.target }}
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          pnpm exec electron-builder --win --arm64 --config electron-builder.arm64.mjs --publish never
+
+      - name: Verify PE Machine Header is Native ARM64 (0xAA64)
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path "out-arm64/win-arm64-unpacked" -Filter "*.exe" |
+            Where-Object { $_.Name -notlike "Uninstall*" } |
+            Select-Object -First 1
+          if (-not $exe) {
+            throw "未找到 out-arm64/win-arm64-unpacked 下的主程序 .exe"
+          }
+          $bytes = [System.IO.File]::ReadAllBytes($exe.FullName)
+          $peOffset = [System.BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [System.BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          $hex = "0x{0:X4}" -f $machine
+          Write-Host "Checked binary: $($exe.Name) | PE Machine: $hex"
+          if ($machine -ne 0xAA64) {
+            throw "架构校验失败：期望 ARM64 (0xAA64)，实际为 $hex"
+          }
+          Write-Host "Verified: Genuine Native Windows ARM64 (0xAA64) binary."
+
+      - name: Read app version
+        id: meta
+        shell: pwsh
+        run: |
+          $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          $tag = "v$ver-win-arm64-$shortSha"
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Upload ARM64 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MoeKoeMusic-v${{ steps.meta.outputs.version }}-win-arm64
+          path: |
+            out-arm64/*.exe
+            out-arm64/*.zip
+          if-no-files-found: error
+
+      - name: Publish to GitHub Releases
+        if: ${{ inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "MoeKoeMusic v${{ steps.meta.outputs.version }} (Windows ARM64 Native)"
+          body: |
+            Native Windows 11 ARM64 build compiled on GitHub `windows-11-arm` runner.
+            - Upstream commit: `${{ github.sha }}`
+            - PE Architecture verified: `0xAA64 (ARM64)`
+            - Targets: `${{ inputs.target }}`
+          files: |
+            out-arm64/*.exe
+            out-arm64/*.zip
