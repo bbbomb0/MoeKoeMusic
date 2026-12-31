@@ -1,6 +1,9 @@
 name: Build Windows ARM64 (Native)
 
 on:
+  schedule:
+    # 每周一 UTC 02:00（北京时间 10:00）自动检查上游更新并编译
+    - cron: "0 2 * * 1"
   workflow_dispatch:
     inputs:
       target:
@@ -22,14 +25,47 @@ permissions:
   contents: write
 
 jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_sha: ${{ steps.check.outputs.upstream_sha }}
+      upstream_short: ${{ steps.check.outputs.upstream_short }}
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      - name: Check latest upstream commit and existing releases
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          UPSTREAM_SHA=$(gh api repos/MoeKoeMusic/MoeKoeMusic/commits/main --jq '.sha')
+          UPSTREAM_SHORT=${UPSTREAM_SHA:0:7}
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          echo "upstream_short=$UPSTREAM_SHORT" >> "$GITHUB_OUTPUT"
+
+          EXISTING_TAGS=$(gh api "repos/${{ github.repository }}/releases?per_page=30" --jq '.[].tag_name' 2>/dev/null || true)
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "Manual trigger: forcing build for upstream $UPSTREAM_SHORT"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          elif echo "$EXISTING_TAGS" | grep -q "win-arm64-${UPSTREAM_SHORT}$"; then
+            echo "Release for upstream $UPSTREAM_SHORT already exists; skipping scheduled build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New upstream commit detected ($UPSTREAM_SHORT); triggering build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build-win-arm64:
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
     runs-on: windows-11-arm
     timeout-minutes: 30
 
     steps:
-      - name: Checkout repository
+      - name: Checkout latest upstream MoeKoeMusic
         uses: actions/checkout@v4
         with:
+          repository: MoeKoeMusic/MoeKoeMusic
+          ref: ${{ needs.check-upstream.outputs.upstream_sha }}
           fetch-depth: 0
 
       - name: Setup pnpm
@@ -80,6 +116,7 @@ jobs:
           import rawConfig from './electron-builder.config.js';
 
           const baseConfig = rawConfig?.default ?? rawConfig;
+          const { artifactName: _dropWinArtifact, ...restWin } = baseConfig.win || {};
           const targetInput = process.env.BUILD_TARGET || 'both';
           const targets =
             targetInput === 'both'
@@ -96,8 +133,16 @@ jobs:
               output: 'out-arm64',
             },
             win: {
-              ...(baseConfig.win || {}),
+              ...restWin,
               target: targets,
+            },
+            nsis: {
+              ...(baseConfig.nsis || {}),
+              artifactName: 'MoeKoe_Music_Setup_v${version}-win-arm64.${ext}',
+            },
+            portable: {
+              ...(baseConfig.portable || {}),
+              artifactName: 'MoeKoe_Music_Portable_v${version}-win-arm64.${ext}',
             },
           };
           '@ | Set-Content -Path electron-builder.arm64.mjs -Encoding UTF8
@@ -106,12 +151,12 @@ jobs:
         shell: pwsh
         env:
           NODE_ENV: production
-          BUILD_TARGET: ${{ inputs.target }}
+          BUILD_TARGET: ${{ inputs.target || 'both' }}
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: |
           pnpm exec electron-builder --win --arm64 --config electron-builder.arm64.mjs --publish never
 
-      - name: Verify PE Machine Header is Native ARM64 (0xAA64)
+      - name: Verify PE Machine Header & Output Files
         shell: pwsh
         run: |
           $exe = Get-ChildItem -Path "out-arm64/win-arm64-unpacked" -Filter "*.exe" |
@@ -129,37 +174,40 @@ jobs:
             throw "架构校验失败：期望 ARM64 (0xAA64)，实际为 $hex"
           }
           Write-Host "Verified: Genuine Native Windows ARM64 (0xAA64) binary."
+          Write-Host "Generated output files in out-arm64:"
+          Get-ChildItem -Path "out-arm64" -File | Select-Object Name, Length | Format-Table -AutoSize
 
       - name: Read app version
         id: meta
         shell: pwsh
         run: |
           $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
-          $tag = "v$ver-win-arm64-$shortSha"
+          $upShort = "${{ needs.check-upstream.outputs.upstream_short }}"
+          $tag = "v$ver-win-arm64-$upShort"
           echo "version=$ver" >> $env:GITHUB_OUTPUT
           echo "tag=$tag" >> $env:GITHUB_OUTPUT
 
       - name: Upload ARM64 Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: MoeKoeMusic-v${{ steps.meta.outputs.version }}-win-arm64
+          name: MoeKoeMusic-v${{ steps.meta.outputs.version }}-win-arm64-${{ needs.check-upstream.outputs.upstream_short }}
           path: |
             out-arm64/*.exe
             out-arm64/*.zip
           if-no-files-found: error
 
       - name: Publish to GitHub Releases
-        if: ${{ inputs.publish_release }}
+        if: ${{ github.event_name == 'schedule' || inputs.publish_release }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          name: "MoeKoeMusic v${{ steps.meta.outputs.version }} (Windows ARM64 Native)"
+          name: "MoeKoeMusic v${{ steps.meta.outputs.version }} (Windows ARM64 Native - ${{ needs.check-upstream.outputs.upstream_short }})"
           body: |
-            Native Windows 11 ARM64 build compiled on GitHub `windows-11-arm` runner.
-            - Upstream commit: `${{ github.sha }}`
+            Native Windows 11 ARM64 build compiled on GitHub `windows-11-arm` runner directly from upstream `MoeKoeMusic/MoeKoeMusic`.
+            - Upstream commit: `${{ needs.check-upstream.outputs.upstream_sha }}`
             - PE Architecture verified: `0xAA64 (ARM64)`
-            - Targets: `${{ inputs.target }}`
+            - Targets: `${{ inputs.target || 'both' }}`
+            - Files: NSIS Installer (`Setup`) & Portable EXE (`Portable`)
           files: |
             out-arm64/*.exe
             out-arm64/*.zip
